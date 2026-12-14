@@ -1,1069 +1,1135 @@
-import tnGovBuildingImg from '../assets/images/tn-gov-building.jpg';
-import {
-  DEFAULT_SERVICE_LIFE_BY_CATEGORY,
-  getActiveDistrict,
-  getEngineerForTaluk,
-  getTalukCoordinates,
-  getTalukList,
-  getVillagesForTaluk,
-  LIFECYCLE_STAGES,
-  STRUCTURAL_CONDITIONS,
-  STRUCTURAL_SYSTEMS
-} from './config.js';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import { getActiveDistrict, getTalukList } from './config.js';
 import {
   BUILDING_CATEGORIES,
-  calculateBuildingAge,
-  calculateEndOfLifeDate,
-  calculateRemainingServiceLife,
-  computeScheduleStatus,
-  DEPARTMENTS,
+  RENOVATION_WORK_ITEMS,
+  addDaysISO,
+  exportBuildingsToCSV,
   formatDisplayDate,
-  formatINR,
   generateBuildingId,
-  getBuildingStatus,
-  getDistrictBuildings,
-  getEndOfLifeWarningLevel,
+  getBuildingCoordinates,
+  getBuildingRenovationHistory,
+  getBuildingRenovationStatus,
+  getTargetRenovationDate,
   getTodayISO,
-  logActivity,
   saveDB
 } from './data.js';
-import { openLifecycleUpdateModal, renderLifecycleTimelineHTML } from './lifecycle.js';
 import {
-  bindBreadcrumbEvents,
-  escapeHTML,
-  openModal,
-  refreshIcons,
-  renderBadge,
-  renderBreadcrumbs,
-  showToast
-} from './ui.js';
+  downloadSampleExcelTemplate,
+  extractTextFromImageFile,
+  extractTextFromPDFFile,
+  parseBuildingFieldsFromText,
+  parseExcelOrCSVFile
+} from './importer.js';
+import { escapeHTML, openModal, refreshIcons, renderBadge, showToast } from './ui.js';
 
-export function renderBuildingRegistration(container, db, user, navigate) {
+function getDefaultBuildingDraft() {
   const dist = getActiveDistrict();
   const taluks = getTalukList(dist);
-  const initialTaluk = taluks[0] || '';
-  const initialVillages = getVillagesForTaluk(initialTaluk, dist);
-  const initialSub = getEngineerForTaluk(initialTaluk, dist);
-  const initialCoords = getTalukCoordinates(initialTaluk, dist);
-  const defaultCat = BUILDING_CATEGORIES[0];
-  const defaultLife = db.settings?.serviceLifeByCategory?.[defaultCat] ?? DEFAULT_SERVICE_LIFE_BY_CATEGORY[defaultCat] ?? 50;
-  const defaultConstrDate = '2010-06-15';
-  const defaultEolDate = calculateEndOfLifeDate(defaultConstrDate, 2010, defaultLife);
-  const defaultId = generateBuildingId(defaultCat, db.buildings);
+  return {
+    id: '',
+    name: '',
+    category: BUILDING_CATEGORIES[0],
+    taluk: taluks[0] || dist.name,
+    village: '',
+    department: 'School Education Department',
+    constructionDate: '',
+    lastRenovationDate: '',
+    nextRenovationDate: '',
+    demolitionDate: '',
+    nextRenovationItem: RENOVATION_WORK_ITEMS[0],
+    remarks: ''
+  };
+}
 
-  container.innerHTML = `
-    ${renderBreadcrumbs([
-      { label: 'Dashboard', route: 'dashboard' },
-      { label: 'District Buildings', route: 'buildings' },
-      { label: 'Building Registration' }
-    ])}
+function buildBuildingFormHTML(b, isEdit, taluks, { showCancel = false } = {}) {
+  return `
+    <form id="building-record-form">
+      <div class="form-grid">
+        <div class="form-group full-width">
+          <label class="form-label" for="bf-name">Building Name <span class="req">*</span></label>
+          <input type="text" class="form-control" id="bf-name" value="${escapeHTML(b.name)}" placeholder="e.g., Government Higher Secondary School, Tambaram" required />
+        </div>
 
-    <div class="page-header">
-      <div>
-        <h1 class="page-title">Building Registration — ${escapeHTML(dist.name)} District</h1>
-        <p class="page-subtitle">Register a government building with administrative jurisdiction &amp; lifecycle parameters</p>
-      </div>
-      <button type="button" class="btn btn-secondary" id="back-to-buildings-btn">
-        <i data-lucide="arrow-left" style="width:16px;height:16px;"></i> All Buildings
-      </button>
-    </div>
+        <div class="form-group">
+          <label class="form-label" for="bf-cat">Category <span class="req">*</span></label>
+          <select class="form-control" id="bf-cat" required>
+            ${BUILDING_CATEGORIES.map(
+              (c) => `<option value="${escapeHTML(c)}" ${b.category === c ? 'selected' : ''}>${escapeHTML(c)}</option>`
+            ).join('')}
+          </select>
+        </div>
 
-    <form class="card" id="building-register-form">
-      <div class="card-header">
-        <h3 class="card-title">Government Building &amp; Lifecycle Registration Form</h3>
-        <span class="card-subtitle">Automatically bound to <strong>${escapeHTML(dist.name)} District, ${escapeHTML(dist.state)}</strong></span>
-      </div>
-      <div class="card-body">
-        <div class="form-grid">
-          <div class="form-group">
-            <label class="form-label">Building ID (Auto-Generated)</label>
-            <input type="text" class="form-control" id="reg-bldg-id" value="${escapeHTML(defaultId)}" readonly />
-          </div>
+        <div class="form-group">
+          <label class="form-label" for="bf-taluk">Taluk <span class="req">*</span></label>
+          <select class="form-control" id="bf-taluk" required>
+            ${taluks.map(
+              (t) => `<option value="${escapeHTML(t)}" ${b.taluk === t ? 'selected' : ''}>${escapeHTML(t)}</option>`
+            ).join('')}
+          </select>
+        </div>
 
-          <div class="form-group">
-            <label class="form-label">District (Configured Scope)</label>
-            <input type="text" class="form-control" id="reg-bldg-district" value="${escapeHTML(dist.name)}" readonly />
-          </div>
+        <div class="form-group">
+          <label class="form-label" for="bf-dept">Department</label>
+          <input type="text" class="form-control" id="bf-dept" value="${escapeHTML(b.department)}" />
+        </div>
 
-          <div class="form-group">
-            <label class="form-label">Building Name <span class="req">*</span></label>
-            <input type="text" class="form-control" id="reg-bldg-name" placeholder="e.g., Govt Higher Secondary School, Tambaram" required />
-          </div>
+        <div class="form-group">
+          <label class="form-label" for="bf-const-date">Construction Date</label>
+          <input type="date" class="form-control" id="bf-const-date" value="${escapeHTML(b.constructionDate || '')}" />
+        </div>
 
-          <div class="form-group">
-            <label class="form-label">Building Category <span class="req">*</span></label>
-            <select class="form-control" id="reg-bldg-category">
-              ${BUILDING_CATEGORIES.map((c) => `<option value="${escapeHTML(c)}">${escapeHTML(c)}</option>`).join('')}
-            </select>
-          </div>
+        <div class="form-group">
+          <label class="form-label" for="bf-last-ren">Last Renovation Date</label>
+          <input type="date" class="form-control" id="bf-last-ren" value="${escapeHTML(b.lastRenovationDate || '')}" />
+        </div>
 
-          <div class="form-group">
-            <label class="form-label">Taluk (${escapeHTML(dist.name)}) <span class="req">*</span></label>
-            <select class="form-control" id="reg-bldg-taluk" required>
-              ${taluks.map((t) => `<option value="${escapeHTML(t)}">${escapeHTML(t)}</option>`).join('')}
-            </select>
-          </div>
+        <div class="form-group">
+          <label class="form-label" for="bf-next-ren">Next Renovation Date</label>
+          <input type="date" class="form-control" id="bf-next-ren" value="${escapeHTML(b.nextRenovationDate || '')}" />
+        </div>
 
-          <div class="form-group">
-            <label class="form-label">Town / Village <span class="req">*</span></label>
-            <select class="form-control" id="reg-bldg-village" required>
-              ${initialVillages.map((v) => `<option value="${escapeHTML(v)}">${escapeHTML(v)}</option>`).join('')}
-            </select>
-          </div>
+        <div class="form-group">
+          <label class="form-label" for="bf-dem-date">Demolition Date (if applicable)</label>
+          <input type="date" class="form-control" id="bf-dem-date" value="${escapeHTML(b.demolitionDate || '')}" />
+        </div>
 
-          <div class="form-group">
-            <label class="form-label">Owning / User Department <span class="req">*</span></label>
-            <select class="form-control" id="reg-bldg-dept">
-              ${DEPARTMENTS.map((dep) => `<option value="${escapeHTML(dep)}">${escapeHTML(dep)}</option>`).join('')}
-            </select>
-          </div>
+        <div class="form-group full-width">
+          <label class="form-label" for="bf-next-item">What to Renovate Next <span class="req">*</span></label>
+          <input
+            type="text"
+            class="form-control"
+            id="bf-next-item"
+            list="renovation-items-list"
+            value="${escapeHTML(b.nextRenovationItem || '')}"
+            required
+          />
+          <datalist id="renovation-items-list">
+            ${RENOVATION_WORK_ITEMS.map((item) => `<option value="${escapeHTML(item)}"></option>`).join('')}
+          </datalist>
+        </div>
 
-          <div class="form-group">
-            <label class="form-label">Responsible Maintenance Authority <span class="req">*</span></label>
-            <input type="text" class="form-control" id="reg-bldg-authority" value="${escapeHTML(initialSub.name)}" required />
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">Assigned Engineer <span class="req">*</span></label>
-            <input type="text" class="form-control" id="reg-bldg-engineer" value="${escapeHTML(initialSub.engineerName)}" required />
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">Construction Agency / Contractor</label>
-            <input type="text" class="form-control" id="reg-bldg-agency" value="TN PWD Buildings Wing" required />
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">Construction Date <span class="req">*</span></label>
-            <input type="date" class="form-control" id="reg-bldg-cdate" value="${defaultConstrDate}" required />
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">Original Construction Cost (₹)</label>
-            <input type="number" min="0" class="form-control" id="reg-bldg-cost" value="14500000" required />
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">Structural System</label>
-            <select class="form-control" id="reg-bldg-system">
-              ${STRUCTURAL_SYSTEMS.map((s) => `<option value="${escapeHTML(s)}">${escapeHTML(s)}</option>`).join('')}
-            </select>
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">Expected Service Life (Years — Planning Indicator)</label>
-            <input type="number" min="10" max="150" class="form-control" id="reg-bldg-life" value="${defaultLife}" required />
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">Estimated End-of-Service-Life Date (Auto)</label>
-            <input type="date" class="form-control" id="reg-bldg-eol" value="${defaultEolDate}" readonly />
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">Initial Structural Condition</label>
-            <select class="form-control" id="reg-bldg-cond">
-              ${STRUCTURAL_CONDITIONS.map((c) => `<option value="${escapeHTML(c)}">${escapeHTML(c)}</option>`).join('')}
-            </select>
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">Floors / Area (sq.ft) <span class="req">*</span></label>
-            <div style="display:flex;gap:8px;">
-              <input type="number" min="1" max="30" class="form-control" id="reg-bldg-floors" value="2" required />
-              <input type="number" min="200" class="form-control" id="reg-bldg-area" value="18000" required />
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label class="form-label">Sample Coordinates (Lat, Lng)</label>
-            <div style="display:flex;gap:8px;">
-              <input type="number" step="0.0001" class="form-control" id="reg-bldg-lat" value="${initialCoords[0]}" />
-              <input type="number" step="0.0001" class="form-control" id="reg-bldg-lng" value="${initialCoords[1]}" />
-            </div>
-          </div>
-
-          <div class="form-group full-width">
-            <label class="form-label">Full Address <span class="req">*</span></label>
-            <textarea rows="2" class="form-control" id="reg-bldg-address" placeholder="Street, locality, pincode..." required></textarea>
-          </div>
-
-          <div class="form-group full-width">
-            <label class="form-label">Building Photograph</label>
-            <input type="file" accept="image/*" class="form-control" id="reg-bldg-image" />
-            <div id="reg-image-preview" style="margin-top:6px;"></div>
-          </div>
+        <div class="form-group full-width">
+          <label class="form-label" for="bf-remarks">Remarks</label>
+          <input type="text" class="form-control" id="bf-remarks" value="${escapeHTML(b.remarks || '')}" />
         </div>
       </div>
 
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" id="cancel-reg-btn">Cancel</button>
-        <button type="submit" class="btn btn-primary">
-          <i data-lucide="save" style="width:16px;height:16px;"></i> Register Building
-        </button>
+      <div class="modal-footer" style="padding: 18px 0 0; margin-top: 18px;">
+        ${
+          isEdit
+            ? '<button type="button" class="btn btn-secondary" id="bf-delete-btn" style="margin-right:auto;">Delete Record</button>'
+            : ''
+        }
+        ${
+          showCancel
+            ? '<button type="button" class="btn btn-secondary" id="bf-cancel-btn">Cancel</button>'
+            : ''
+        }
+        <button type="submit" class="btn btn-primary">${isEdit ? 'Save Changes' : 'Add Building'}</button>
       </div>
     </form>
   `;
+}
 
-  refreshIcons();
-  bindBreadcrumbEvents(container, navigate);
+function bindBuildingFormEvents(db, existingBuilding, isEdit, onSaved, onCancel) {
+  const b = existingBuilding || getDefaultBuildingDraft();
 
-  let uploadedImageData = '';
-
-  const recalcEOL = () => {
-    const cdate = document.getElementById('reg-bldg-cdate').value;
-    const life = document.getElementById('reg-bldg-life').value;
-    const yr = cdate ? Number(cdate.slice(0, 4)) : 2010;
-    document.getElementById('reg-bldg-eol').value = calculateEndOfLifeDate(cdate, yr, life);
-  };
-
-  document.getElementById('reg-bldg-category')?.addEventListener('change', (e) => {
-    const cat = e.target.value;
-    document.getElementById('reg-bldg-id').value = generateBuildingId(cat, db.buildings);
-    const catLife = db.settings?.serviceLifeByCategory?.[cat] ?? DEFAULT_SERVICE_LIFE_BY_CATEGORY[cat] ?? 50;
-    document.getElementById('reg-bldg-life').value = catLife;
-    recalcEOL();
+  document.getElementById('bf-cancel-btn')?.addEventListener('click', () => {
+    if (typeof onCancel === 'function') onCancel();
   });
 
-  document.getElementById('reg-bldg-cdate')?.addEventListener('change', recalcEOL);
-  document.getElementById('reg-bldg-life')?.addEventListener('input', recalcEOL);
-
-  document.getElementById('reg-bldg-taluk')?.addEventListener('change', (e) => {
-    const taluk = e.target.value;
-    const villages = getVillagesForTaluk(taluk, dist);
-    document.getElementById('reg-bldg-village').innerHTML = villages
-      .map((v) => `<option value="${escapeHTML(v)}">${escapeHTML(v)}</option>`)
-      .join('');
-
-    const sub = getEngineerForTaluk(taluk, dist);
-    document.getElementById('reg-bldg-authority').value = sub.name;
-    document.getElementById('reg-bldg-engineer').value = sub.engineerName;
-
-    const coords = getTalukCoordinates(taluk, dist);
-    document.getElementById('reg-bldg-lat').value = coords[0];
-    document.getElementById('reg-bldg-lng').value = coords[1];
-  });
-
-  document.getElementById('back-to-buildings-btn')?.addEventListener('click', () => navigate('buildings'));
-  document.getElementById('cancel-reg-btn')?.addEventListener('click', () => navigate('buildings'));
-
-  document.getElementById('reg-bldg-image')?.addEventListener('change', (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      uploadedImageData = reader.result;
-      document.getElementById('reg-image-preview').innerHTML =
-        `<img src="${uploadedImageData}" alt="Preview" style="max-height:90px;border-radius:4px;border:1px solid var(--border-light);" />`;
-    };
-    reader.readAsDataURL(file);
-  });
-
-  document.getElementById('building-register-form')?.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const cdate = document.getElementById('reg-bldg-cdate').value;
-    const life = Number(document.getElementById('reg-bldg-life').value) || 50;
-    const yr = cdate ? Number(cdate.slice(0, 4)) : 2010;
-    const newBuilding = {
-      id: document.getElementById('reg-bldg-id').value.trim(),
-      name: document.getElementById('reg-bldg-name').value.trim(),
-      category: document.getElementById('reg-bldg-category').value,
-      district: dist.name,
-      taluk: document.getElementById('reg-bldg-taluk').value,
-      village: document.getElementById('reg-bldg-village').value,
-      address: document.getElementById('reg-bldg-address').value.trim(),
-      department: document.getElementById('reg-bldg-dept').value,
-      subdivision: document.getElementById('reg-bldg-authority').value.trim(),
-      maintenanceAuthority: document.getElementById('reg-bldg-authority').value.trim(),
-      constructionDate: cdate,
-      yearOfConstruction: yr,
-      originalConstructionCost: Number(document.getElementById('reg-bldg-cost').value) || 0,
-      floors: Number(document.getElementById('reg-bldg-floors').value),
-      areaSqFt: Number(document.getElementById('reg-bldg-area').value),
-      constructionAgency: document.getElementById('reg-bldg-agency').value.trim(),
-      structuralSystem: document.getElementById('reg-bldg-system').value,
-      expectedServiceLifeYears: life,
-      estimatedEndOfLifeDate: calculateEndOfLifeDate(cdate, yr, life),
-      structuralCondition: document.getElementById('reg-bldg-cond').value,
-      lastStructuralInspectionDate: getTodayISO(),
-      nextStructuralInspectionDate: calculateEndOfLifeDate(getTodayISO(), new Date().getFullYear(), 1),
-      lifecycleStage: yr >= new Date().getFullYear() - 2 ? 'Newly Constructed' : 'In Service',
-      demolitionStatus: 'None',
-      reconstructionStatus: 'Not Required',
-      previousBuildingId: '',
-      assignedEngineer: document.getElementById('reg-bldg-engineer').value.trim(),
-      lat: Number(document.getElementById('reg-bldg-lat').value) || dist.center[0],
-      lng: Number(document.getElementById('reg-bldg-lng').value) || dist.center[1],
-      imageData: uploadedImageData
-    };
-
-    db.buildings.unshift(newBuilding);
-    logActivity(db, user.name, `Registered building in ${newBuilding.taluk} Taluk`, newBuilding.id);
+  document.getElementById('bf-delete-btn')?.addEventListener('click', () => {
+    db.buildings = db.buildings.filter((x) => x.id !== b.id);
     saveDB(db);
-    showToast(`Building ${newBuilding.id} registered in ${dist.name} District.`, 'success');
-    navigate('buildings');
+    showToast(`Deleted building ${b.id}.`);
+    if (typeof onSaved === 'function') onSaved();
+  });
+
+  document.getElementById('building-record-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const category = document.getElementById('bf-cat').value;
+    const payload = {
+      id: isEdit ? b.id : generateBuildingId(category, db.buildings),
+      name: document.getElementById('bf-name').value.trim(),
+      category,
+      taluk: document.getElementById('bf-taluk').value,
+      village: b.village || document.getElementById('bf-taluk').value,
+      department: document.getElementById('bf-dept').value.trim() || 'Public Works Department (PWD)',
+      constructionDate: document.getElementById('bf-const-date').value,
+      lastRenovationDate: document.getElementById('bf-last-ren').value,
+      nextRenovationDate: document.getElementById('bf-next-ren').value,
+      demolitionDate: document.getElementById('bf-dem-date').value,
+      nextRenovationItem: document.getElementById('bf-next-item').value.trim(),
+      remarks: document.getElementById('bf-remarks').value.trim()
+    };
+
+    if (isEdit) {
+      Object.assign(existingBuilding, payload);
+      showToast(`Updated ${payload.id}.`);
+    } else {
+      db.buildings.unshift(payload);
+      showToast(`Added ${payload.id} to database.`);
+    }
+
+    saveDB(db);
+    if (typeof onSaved === 'function') onSaved(payload);
   });
 }
 
-export function renderBuildingsList(container, db, user, navigate, onViewBuilding) {
+function applyDraftToForm(fields) {
+  const setVal = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && val !== undefined && val !== null) el.value = val;
+  };
+  setVal('bf-name', fields.name || '');
+  setVal('bf-cat', fields.category || BUILDING_CATEGORIES[0]);
+  setVal('bf-taluk', fields.taluk || '');
+  setVal('bf-dept', fields.department || '');
+  setVal('bf-const-date', fields.constructionDate || '');
+  setVal('bf-last-ren', fields.lastRenovationDate || '');
+  setVal('bf-next-ren', fields.nextRenovationDate || '');
+  setVal('bf-dem-date', fields.demolitionDate || '');
+  setVal('bf-next-item', fields.nextRenovationItem || RENOVATION_WORK_ITEMS[0]);
+  setVal('bf-remarks', fields.remarks || '');
+}
+
+export function renderAddBuildingPage(container, db, onSaved, onCancel) {
   const dist = getActiveDistrict();
   const taluks = getTalukList(dist);
+  const draft = getDefaultBuildingDraft();
+  let parsedExcelRows = [];
 
-  let searchQ = '';
-  let talukFilter = 'All';
-  let deptFilter = 'All';
-  let catFilter = 'All';
-  let stageFilter = 'All';
-  let sortCol = 'id';
-  let sortAsc = true;
-
-  const draw = () => {
-    const q = searchQ.trim().toLowerCase();
-    const districtBuildings = getDistrictBuildings(db);
-    const filtered = districtBuildings
-      .filter((b) => {
-        if (q && !b.name.toLowerCase().includes(q) && !b.id.toLowerCase().includes(q) && !(b.village || '').toLowerCase().includes(q)) return false;
-        if (talukFilter !== 'All' && b.taluk !== talukFilter) return false;
-        if (deptFilter !== 'All' && b.department !== deptFilter) return false;
-        if (catFilter !== 'All' && b.category !== catFilter) return false;
-        if (stageFilter !== 'All' && b.lifecycleStage !== stageFilter) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        const va = a[sortCol] ?? '';
-        const vb = b[sortCol] ?? '';
-        if (typeof va === 'number' && typeof vb === 'number') return sortAsc ? va - vb : vb - va;
-        return sortAsc ? String(va).localeCompare(String(vb)) : String(vb).localeCompare(String(va));
-      });
-
-    container.innerHTML = `
-      ${renderBreadcrumbs([{ label: 'Dashboard', route: 'dashboard' }, { label: 'Building Registry' }])}
-
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">${escapeHTML(dist.name)} District — Building Registry</h1>
-          <p class="page-subtitle">Registered government buildings in ${escapeHTML(dist.name)} District (${filtered.length} records)</p>
-        </div>
-        <button type="button" class="btn btn-primary" id="btn-goto-register">
-          <i data-lucide="plus" style="width:16px;height:16px;"></i> Register New Building
+  container.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Add New Building Record</h1>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="btn btn-secondary" id="btn-sample-excel">
+          <i data-lucide="download" style="width:15px;height:15px;"></i> Sample Excel
         </button>
       </div>
+    </div>
 
-      <div class="filter-bar">
-        <input type="text" class="form-control search-control" id="bldg-search" placeholder="Search by Building Name, ID, or Village/Town..." value="${escapeHTML(searchQ)}" />
-        <select class="form-control" id="bldg-taluk-filter">
-          <option value="All">All Taluks (${escapeHTML(dist.name)})</option>
-          ${taluks.map((t) => `<option value="${escapeHTML(t)}" ${talukFilter === t ? 'selected' : ''}>${escapeHTML(t)}</option>`).join('')}
-        </select>
-        <select class="form-control" id="bldg-dept-filter">
-          <option value="All">All Departments</option>
-          ${DEPARTMENTS.map((d) => `<option value="${escapeHTML(d)}" ${deptFilter === d ? 'selected' : ''}>${escapeHTML(d)}</option>`).join('')}
-        </select>
-        <select class="form-control" id="bldg-cat-filter">
-          <option value="All">All Categories</option>
-          ${BUILDING_CATEGORIES.map((c) => `<option value="${escapeHTML(c)}" ${catFilter === c ? 'selected' : ''}>${escapeHTML(c)}</option>`).join('')}
-        </select>
-        <select class="form-control" id="bldg-stage-filter">
-          <option value="All">All Lifecycle Stages</option>
-          ${LIFECYCLE_STAGES.map((st) => `<option value="${escapeHTML(st)}" ${stageFilter === st ? 'selected' : ''}>${escapeHTML(st)}</option>`).join('')}
-        </select>
+    <div class="card" style="margin-bottom: 18px;">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Import from Excel, Picture, or PDF</h2>
+        </div>
+      </div>
+      <div style="padding: 18px 24px;">
+        <label class="import-dropzone" id="import-dropzone" for="import-file-input">
+          <input
+            type="file"
+            id="import-file-input"
+            accept=".xlsx,.xls,.csv,.png,.jpg,.jpeg,.webp,.pdf"
+            hidden
+          />
+          <i data-lucide="upload" style="width:22px;height:22px;"></i>
+          <div>
+            <strong>Click to upload or drop a file</strong>
+            <div class="cell-sub">Excel (.xlsx, .xls, .csv), Picture (.png, .jpg, .webp), or PDF (.pdf including scanned pictures)</div>
+          </div>
+        </label>
+
+        <div id="import-status-box" class="import-status-box" hidden></div>
+        <div id="import-preview-slot"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Building Details (${escapeHTML(dist.name)} District)</h2>
+        </div>
+      </div>
+      <div style="padding: 22px 24px;">
+        ${buildBuildingFormHTML(draft, false, taluks, { showCancel: true })}
+      </div>
+    </div>
+  `;
+
+  refreshIcons();
+  bindBuildingFormEvents(db, null, false, onSaved, onCancel);
+
+  const statusBox = document.getElementById('import-status-box');
+  const previewSlot = document.getElementById('import-preview-slot');
+  const dropzone = document.getElementById('import-dropzone');
+  const fileInput = document.getElementById('import-file-input');
+
+  const setStatus = (msg) => {
+    if (!statusBox) return;
+    if (!msg) {
+      statusBox.hidden = true;
+      statusBox.textContent = '';
+      return;
+    }
+    statusBox.hidden = false;
+    statusBox.textContent = msg;
+  };
+
+  const handleSelectedFile = async (file) => {
+    if (!file) return;
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    previewSlot.innerHTML = '';
+    parsedExcelRows = [];
+
+    try {
+      if (['xlsx', 'xls', 'csv'].includes(ext)) {
+        setStatus(`Reading spreadsheet "${file.name}"...`);
+        parsedExcelRows = await parseExcelOrCSVFile(file);
+        setStatus(`Found ${parsedExcelRows.length} building record(s) in "${file.name}".`);
+
+        previewSlot.innerHTML = `
+          <div class="import-preview-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-import-all-rows">
+              Import All (${parsedExcelRows.length}) Buildings
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-fill-first-row">
+              Fill Form with First Row
+            </button>
+          </div>
+          <div class="table-responsive" style="margin-top:12px;border:1px solid var(--wise-border);border-radius:14px;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Building Name</th>
+                  <th>Category</th>
+                  <th>Taluk</th>
+                  <th>Last Renovation</th>
+                  <th>Next Renovation</th>
+                  <th>Demolition Date</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${parsedExcelRows
+                  .slice(0, 10)
+                  .map(
+                    (r) => `
+                  <tr>
+                    <td><strong>${escapeHTML(r.name)}</strong></td>
+                    <td>${escapeHTML(r.category)}</td>
+                    <td>${escapeHTML(r.taluk)}</td>
+                    <td>${formatDisplayDate(r.lastRenovationDate)}</td>
+                    <td>${formatDisplayDate(r.nextRenovationDate)}</td>
+                    <td>${formatDisplayDate(r.demolitionDate)}</td>
+                  </tr>
+                `
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        `;
+
+        document.getElementById('btn-import-all-rows')?.addEventListener('click', () => {
+          parsedExcelRows
+            .slice()
+            .reverse()
+            .forEach((row) => {
+              const id = generateBuildingId(row.category, db.buildings);
+              db.buildings.unshift({ id, ...row });
+            });
+          saveDB(db);
+          showToast(`Imported ${parsedExcelRows.length} building(s) into database.`);
+          if (typeof onSaved === 'function') onSaved();
+        });
+
+        document.getElementById('btn-fill-first-row')?.addEventListener('click', () => {
+          if (parsedExcelRows[0]) {
+            applyDraftToForm(parsedExcelRows[0]);
+            showToast('First row filled into the form below.');
+          }
+        });
+        return;
+      }
+
+      if (['png', 'jpg', 'jpeg', 'webp'].includes(ext) || file.type.startsWith('image/')) {
+        const previewUrl = URL.createObjectURL(file);
+        const extractedText = await extractTextFromImageFile(file, setStatus);
+        const parsed = parseBuildingFieldsFromText(extractedText, file.name);
+        applyDraftToForm(parsed);
+        setStatus(`Extracted fields from picture "${file.name}" into the form below.`);
+
+        previewSlot.innerHTML = `
+          <div class="import-media-preview">
+            <img src="${previewUrl}" alt="Uploaded building document" />
+            <div style="flex:1;min-width:0;">
+              <label class="form-label" for="import-raw-text">Extracted Text</label>
+              <textarea id="import-raw-text" class="form-control" rows="4" readonly>${escapeHTML(extractedText || 'No readable text detected — edit form fields manually.')}</textarea>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (ext === 'pdf' || file.type === 'application/pdf') {
+        const extractedText = await extractTextFromPDFFile(file, setStatus);
+        const parsed = parseBuildingFieldsFromText(extractedText, file.name);
+        applyDraftToForm(parsed);
+        setStatus(`Extracted fields from PDF "${file.name}" into the form below.`);
+
+        previewSlot.innerHTML = `
+          <div class="import-media-preview">
+            <div style="flex:1;min-width:0;">
+              <label class="form-label" for="import-raw-text">Extracted Text from PDF</label>
+              <textarea id="import-raw-text" class="form-control" rows="4" readonly>${escapeHTML(extractedText || 'No readable text detected — edit form fields manually.')}</textarea>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      setStatus('Unsupported file type. Please choose Excel (.xlsx, .xls, .csv), Picture (.png, .jpg, .webp), or PDF (.pdf).');
+    } catch (err) {
+      setStatus(`Import failed: ${err?.message || 'Unable to read file.'}`);
+    }
+  };
+
+  document.getElementById('btn-sample-excel')?.addEventListener('click', () => {
+    downloadSampleExcelTemplate();
+    showToast('Downloaded sample Excel template.');
+  });
+
+  fileInput?.addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (file) handleSelectedFile(file);
+  });
+
+  dropzone?.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dropzone.classList.add('dragover');
+  });
+
+  dropzone?.addEventListener('dragleave', () => {
+    dropzone.classList.remove('dragover');
+  });
+
+  dropzone?.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropzone.classList.remove('dragover');
+    const file = e.dataTransfer?.files?.[0];
+    if (file) handleSelectedFile(file);
+  });
+}
+
+export function openBuildingFormModal(db, existingBuilding, onSaved) {
+  const dist = getActiveDistrict();
+  const taluks = getTalukList(dist);
+  const isEdit = Boolean(existingBuilding);
+  const b = existingBuilding || getDefaultBuildingDraft();
+
+  openModal({
+    title: isEdit ? `Edit Building — ${b.id}` : 'Add New Building Record',
+    large: true,
+    bodyHTML: buildBuildingFormHTML(b, isEdit, taluks),
+    onMount: (close) => {
+      bindBuildingFormEvents(db, existingBuilding, isEdit, () => {
+        close();
+        if (typeof onSaved === 'function') onSaved();
+      });
+    }
+  });
+}
+
+export function openMarkRenovatedModal(db, building, onSaved) {
+  const today = getTodayISO();
+  const suggestedNext = addDaysISO(today, 365 * 3);
+  const currentIdx = RENOVATION_WORK_ITEMS.indexOf(building.nextRenovationItem);
+  const nextSuggestedWork = RENOVATION_WORK_ITEMS[(currentIdx + 1) % RENOVATION_WORK_ITEMS.length];
+
+  openModal({
+    title: `Complete Renovation — ${building.id}`,
+    bodyHTML: `
+      <p style="margin-top:0;">
+        <strong>${escapeHTML(building.name)}</strong> (${escapeHTML(building.category)})<br />
+        Completed Work: ${escapeHTML(building.nextRenovationItem || 'General Renovation')}
+      </p>
+      <form id="mark-renovated-form">
+        <div class="form-grid">
+          <div class="form-group">
+            <label class="form-label" for="mr-completed-date">Last Renovation Date (Completed) <span class="req">*</span></label>
+            <input type="date" class="form-control" id="mr-completed-date" value="${today}" required />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="mr-next-date">Next Renovation Date <span class="req">*</span></label>
+            <input type="date" class="form-control" id="mr-next-date" value="${suggestedNext}" required />
+          </div>
+          <div class="form-group full-width">
+            <label class="form-label" for="mr-next-item">What to Renovate Next <span class="req">*</span></label>
+            <input type="text" class="form-control" id="mr-next-item" list="mr-items-list" value="${escapeHTML(nextSuggestedWork)}" required />
+            <datalist id="mr-items-list">
+              ${RENOVATION_WORK_ITEMS.map((item) => `<option value="${escapeHTML(item)}"></option>`).join('')}
+            </datalist>
+          </div>
+        </div>
+        <div class="modal-footer" style="padding: 16px 0 0; margin-top: 16px;">
+          <button type="submit" class="btn btn-primary">Save Renovation Record</button>
+        </div>
+      </form>
+    `,
+    onMount: (close) => {
+      document.getElementById('mark-renovated-form')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const completedDate = document.getElementById('mr-completed-date').value;
+        const nextDate = document.getElementById('mr-next-date').value;
+        const nextItem = document.getElementById('mr-next-item').value.trim();
+        const completedWork = building.nextRenovationItem || 'General Renovation';
+
+        const existingHistory = getBuildingRenovationHistory(building);
+        building.renovationHistory = [
+          {
+            date: completedDate,
+            workDone: completedWork,
+            agency: 'TN PWD Buildings Wing',
+            remarks: `Completed on ${completedDate}.`
+          },
+          ...existingHistory
+        ];
+
+        building.lastRenovationDate = completedDate;
+        building.nextRenovationDate = nextDate;
+        delete building.renovationDate;
+        building.nextRenovationItem = nextItem;
+        building.remarks = `Last renovated on ${completedDate}. Next: ${nextItem}.`;
+
+        saveDB(db);
+        close();
+        showToast(`Renovation logged for ${building.id}. Next due ${formatDisplayDate(nextDate)}.`);
+        if (typeof onSaved === 'function') onSaved();
+      });
+    }
+  });
+}
+
+let activeDetailMap = null;
+
+export function renderBuildingDetailsPage(container, db, buildingId, onBack, onUpdated) {
+  if (activeDetailMap) {
+    activeDetailMap.remove();
+    activeDetailMap = null;
+  }
+
+  const building = db.buildings.find((x) => x.id === buildingId);
+  if (!building) {
+    container.innerHTML = `
+      <div class="card">
+        <div style="padding: 28px; text-align: center;">
+          <p>Building record not found.</p>
+          <button type="button" class="btn btn-primary" id="bd-back-btn">Back</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('bd-back-btn')?.addEventListener('click', () => onBack?.());
+    return;
+  }
+
+  const today = getTodayISO();
+  const reminderDays = db.settings?.reminderDays ?? 30;
+  const status = getBuildingRenovationStatus(building, today, reminderDays);
+  const [lat, lng] = getBuildingCoordinates(building);
+  const history = getBuildingRenovationHistory(building);
+
+  container.innerHTML = `
+    <div class="page-header">
+      <div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+          <code>${escapeHTML(building.id)}</code>
+          ${renderBadge(status)}
+        </div>
+        <h1 class="page-title">${escapeHTML(building.name)}</h1>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="btn btn-secondary" id="bd-back-btn">
+          <i data-lucide="arrow-left" style="width:15px;height:15px;"></i> Back
+        </button>
+        <button type="button" class="btn btn-secondary" id="bd-edit-btn">Edit</button>
+        ${
+          building.demolitionDate
+            ? ''
+            : '<button type="button" class="btn btn-primary" id="bd-ren-btn">Mark Renovated</button>'
+        }
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom: 18px;">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Building Details</h2>
+        </div>
+      </div>
+      <div style="padding: 18px 24px;">
+        <div class="detail-info-grid">
+          <div class="detail-info-item">
+            <span class="detail-info-label">Category</span>
+            <strong>${escapeHTML(building.category)}</strong>
+          </div>
+          <div class="detail-info-item">
+            <span class="detail-info-label">Taluk &amp; Location</span>
+            <strong>${escapeHTML(building.taluk)}${building.village && building.village !== building.taluk ? `, ${escapeHTML(building.village)}` : ''}</strong>
+          </div>
+          <div class="detail-info-item">
+            <span class="detail-info-label">Department</span>
+            <strong>${escapeHTML(building.department)}</strong>
+          </div>
+          <div class="detail-info-item">
+            <span class="detail-info-label">Construction Date</span>
+            <strong>${formatDisplayDate(building.constructionDate)}</strong>
+          </div>
+          <div class="detail-info-item">
+            <span class="detail-info-label">Last Renovation Date</span>
+            <strong>${formatDisplayDate(building.lastRenovationDate)}</strong>
+          </div>
+          <div class="detail-info-item">
+            <span class="detail-info-label">Next Renovation Date</span>
+            <strong>${formatDisplayDate(building.nextRenovationDate)}</strong>
+          </div>
+          <div class="detail-info-item">
+            <span class="detail-info-label">Demolition Date</span>
+            <strong>${formatDisplayDate(building.demolitionDate)}</strong>
+          </div>
+          <div class="detail-info-item">
+            <span class="detail-info-label">What to Renovate Next</span>
+            <strong>${escapeHTML(building.nextRenovationItem || '—')}</strong>
+          </div>
+          <div class="detail-info-item">
+            <span class="detail-info-label">Remarks</span>
+            <strong>${escapeHTML(building.remarks || '—')}</strong>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2-cols">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Location on Map</h2>
+          </div>
+          <a
+            href="https://www.google.com/maps?q=${lat},${lng}"
+            target="_blank"
+            rel="noreferrer"
+            class="btn btn-secondary btn-sm"
+            style="text-decoration:none;"
+          >
+            Open in Maps
+          </a>
+        </div>
+        <div style="padding: 16px 20px;">
+          <div id="building-detail-map" class="detail-map-box"></div>
+          <div class="cell-sub" style="margin-top: 8px;">
+            Coordinates: ${lat}, ${lng} &bull; ${escapeHTML(building.taluk)} Taluk, Chengalpattu District
+          </div>
+        </div>
       </div>
 
       <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Last Renovation List (${history.length})</h2>
+          </div>
+        </div>
         <div class="table-responsive">
           <table class="data-table">
             <thead>
               <tr>
-                <th class="sortable" data-sort="id">Building ID</th>
-                <th class="sortable" data-sort="name">Building Name</th>
-                <th class="sortable" data-sort="taluk">Taluk / Village</th>
-                <th>Department</th>
-                <th>Lifecycle Stage</th>
-                <th>Condition</th>
-                <th>Maint. Status</th>
-                <th>Actions</th>
+                <th>Date</th>
+                <th>Work Done</th>
+                <th>Agency</th>
+                <th>Remarks</th>
               </tr>
             </thead>
             <tbody>
               ${
-                filtered.length === 0
-                  ? '<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--text-muted);">No buildings match your filters.</td></tr>'
-                  : filtered
-                      .map((b) => {
-                        const status = getBuildingStatus(b.id, db);
-                        const age = calculateBuildingAge(b);
-                        return `
-                          <tr>
-                            <td>
-                              <a href="#profile" class="view-bldg-link" data-id="${escapeHTML(b.id)}"><strong>${escapeHTML(b.id)}</strong></a>
-                            </td>
-                            <td>
-                              <div style="font-weight:600;">${escapeHTML(b.name)}</div>
-                              <div style="font-size:11.5px;color:var(--text-muted);">
-                                ${escapeHTML(b.category)} &bull; Built ${b.yearOfConstruction} (${age} yrs) &bull; ${b.floors} Floors
-                              </div>
-                            </td>
-                            <td>
-                              <div><strong>${escapeHTML(b.taluk)}</strong></div>
-                              <div style="font-size:11.5px;color:var(--text-muted);">${escapeHTML(b.village || '—')}</div>
-                            </td>
-                            <td style="font-size:12px;">${escapeHTML(b.department)}</td>
-                            <td>${renderBadge(b.lifecycleStage)}</td>
-                            <td>${renderBadge(b.structuralCondition)}</td>
-                            <td>${renderBadge(status)}</td>
-                            <td>
-                              <div style="display:flex;gap:6px;">
-                                <button type="button" class="btn btn-secondary btn-sm view-bldg-btn" data-id="${escapeHTML(b.id)}" title="Open 9-Tab Profile">
-                                  <i data-lucide="eye" style="width:14px;height:14px;"></i>
-                                </button>
-                                <button type="button" class="btn btn-secondary btn-sm edit-bldg-btn" data-id="${escapeHTML(b.id)}" title="Edit Building">
-                                  <i data-lucide="edit-2" style="width:14px;height:14px;"></i>
-                                </button>
-                                <button type="button" class="btn btn-danger btn-sm del-bldg-btn" data-id="${escapeHTML(b.id)}" title="Delete Building">
-                                  <i data-lucide="trash-2" style="width:14px;height:14px;"></i>
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        `;
-                      })
+                history.length === 0
+                  ? '<tr><td colspan="4" style="text-align:center;padding:24px;">No prior renovations recorded for this building.</td></tr>'
+                  : history
+                      .map(
+                        (h) => `
+                  <tr>
+                    <td><strong>${formatDisplayDate(h.date)}</strong></td>
+                    <td>${escapeHTML(h.workDone)}</td>
+                    <td>${escapeHTML(h.agency || '—')}</td>
+                    <td class="cell-sub">${escapeHTML(h.remarks || '—')}</td>
+                  </tr>
+                `
+                      )
                       .join('')
               }
             </tbody>
           </table>
         </div>
       </div>
-    `;
+    </div>
+  `;
 
-    refreshIcons();
-    bindBreadcrumbEvents(container, navigate);
+  refreshIcons();
 
-    document.getElementById('btn-goto-register')?.addEventListener('click', () => navigate('building-register'));
-    document.getElementById('bldg-search')?.addEventListener('input', (e) => {
-      searchQ = e.target.value;
-      draw();
-      const input = document.getElementById('bldg-search');
-      input?.focus();
-      input?.setSelectionRange(searchQ.length, searchQ.length);
-    });
-    document.getElementById('bldg-taluk-filter')?.addEventListener('change', (e) => {
-      talukFilter = e.target.value;
-      draw();
-    });
-    document.getElementById('bldg-dept-filter')?.addEventListener('change', (e) => {
-      deptFilter = e.target.value;
-      draw();
-    });
-    document.getElementById('bldg-cat-filter')?.addEventListener('change', (e) => {
-      catFilter = e.target.value;
-      draw();
-    });
-    document.getElementById('bldg-stage-filter')?.addEventListener('change', (e) => {
-      stageFilter = e.target.value;
-      draw();
+  const mapEl = document.getElementById('building-detail-map');
+  if (mapEl) {
+    activeDetailMap = L.map(mapEl).setView([lat, lng], 14);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap'
+    }).addTo(activeDetailMap);
+
+    const pinIcon = L.divIcon({
+      className: 'wise-map-pin',
+      html: '<span class="wise-map-pin-dot"></span>',
+      iconSize: [24, 24],
+      iconAnchor: [12, 12]
     });
 
-    container.querySelectorAll('th.sortable').forEach((th) => {
-      th.addEventListener('click', () => {
-        const col = th.getAttribute('data-sort');
-        if (sortCol === col) sortAsc = !sortAsc;
-        else {
-          sortCol = col;
-          sortAsc = true;
-        }
-        draw();
-      });
-    });
+    L.marker([lat, lng], { icon: pinIcon })
+      .addTo(activeDetailMap)
+      .bindPopup(
+        `<strong>${escapeHTML(building.name)}</strong><br/>${escapeHTML(building.category)} &bull; ${escapeHTML(building.taluk)}`
+      )
+      .openPopup();
+  }
 
-    container.querySelectorAll('.view-bldg-btn, .view-bldg-link').forEach((el) => {
-      el.addEventListener('click', (e) => {
-        e.preventDefault();
-        onViewBuilding(el.getAttribute('data-id'), 'overview');
-      });
-    });
+  document.getElementById('bd-back-btn')?.addEventListener('click', () => {
+    if (activeDetailMap) {
+      activeDetailMap.remove();
+      activeDetailMap = null;
+    }
+    onBack?.();
+  });
 
-    container.querySelectorAll('.edit-bldg-btn').forEach((btn) => {
-      btn.addEventListener('click', () => openEditBuildingModal(btn.getAttribute('data-id'), db, user, draw));
-    });
+  document.getElementById('bd-edit-btn')?.addEventListener('click', () => {
+    openBuildingFormModal(db, building, () => onUpdated?.());
+  });
 
-    container.querySelectorAll('.del-bldg-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.getAttribute('data-id');
-        const b = db.buildings.find((x) => x.id === id);
-        if (window.confirm(`Delete building "${b?.name}" (${id})?`)) {
-          db.buildings = db.buildings.filter((x) => x.id !== id);
-          db.schedules = db.schedules.filter((s) => s.buildingId !== id);
-          logActivity(db, user.name, `Deleted building ${b?.name || id}`, id);
-          saveDB(db);
-          showToast(`Building ${id} deleted.`, 'success');
-          draw();
-        }
-      });
-    });
-  };
-
-  draw();
+  document.getElementById('bd-ren-btn')?.addEventListener('click', () => {
+    openMarkRenovatedModal(db, building, () => onUpdated?.());
+  });
 }
 
-const PROFILE_TABS = [
-  { id: 'overview', label: '1. Overview' },
-  { id: 'info', label: '2. Building Information' },
-  { id: 'timeline', label: '3. Lifecycle Timeline' },
-  { id: 'maintenance', label: '4. Maintenance History' },
-  { id: 'inspections', label: '5. Structural Inspections' },
-  { id: 'renovation', label: '6. Renovation History' },
-  { id: 'demolition', label: '7. Demolition Records' },
-  { id: 'reconstruction', label: '8. Reconstruction History' },
-  { id: 'documents', label: '9. Documents & Photographs' }
-];
+export function renderBuildingsDatabase(container, db, initialFilter = {}, onDBChanged, onOpenAddPage, onViewBuilding) {
+  const state = {
+    search: initialFilter.search || '',
+    category: initialFilter.category || 'ALL',
+    status: initialFilter.status || 'ALL',
+    dateField: initialFilter.dateField || 'nextRenovationDate',
+    fromDate: initialFilter.fromDate || '',
+    toDate: initialFilter.toDate || '',
+    sortBy: initialFilter.sortBy || 'next-ren-asc',
+    page: 1,
+    pageSize: 50
+  };
 
-export function renderBuildingDetailsPage(container, db, user, buildingId, initialTab = 'overview', navigate, onViewBuilding) {
-  let activeTab = initialTab || 'overview';
-  const reminderDays = db.settings?.reminderDays ?? 30;
+  const getFieldDate = (b, field) => {
+    if (field === 'targetRenovationDate') return getTargetRenovationDate(b);
+    return b[field] || '';
+  };
+
+  const getFilteredBuildings = () => {
+    const today = getTodayISO();
+    const reminderDays = db.settings?.reminderDays ?? 30;
+    const q = state.search.trim().toLowerCase();
+
+    const filtered = db.buildings.filter((b) => {
+      if (state.category !== 'ALL' && b.category !== state.category) return false;
+
+      const status = getBuildingRenovationStatus(b, today, reminderDays);
+      if (state.status === 'DUE_ALERT') {
+        if (!['Overdue', 'Due Today', 'Due Soon'].includes(status)) return false;
+      } else if (state.status === 'DEMOLITION_ALL') {
+        if (!b.demolitionDate) return false;
+      } else if (state.status !== 'ALL' && status !== state.status) {
+        return false;
+      }
+
+      if (state.fromDate || state.toDate) {
+        const dVal = getFieldDate(b, state.dateField);
+        if (!dVal) return false;
+        if (state.fromDate && dVal < state.fromDate) return false;
+        if (state.toDate && dVal > state.toDate) return false;
+      }
+
+      if (q) {
+        const hay = `${b.id} ${b.name} ${b.category} ${b.taluk} ${b.department} ${b.nextRenovationItem}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+
+      return true;
+    });
+
+    const cmpDateAsc = (aStr, bStr) => {
+      if (!aStr && !bStr) return 0;
+      if (!aStr) return 1;
+      if (!bStr) return -1;
+      return aStr.localeCompare(bStr);
+    };
+
+    const cmpDateDesc = (aStr, bStr) => {
+      if (!aStr && !bStr) return 0;
+      if (!aStr) return 1;
+      if (!bStr) return -1;
+      return bStr.localeCompare(aStr);
+    };
+
+    filtered.sort((a, b) => {
+      switch (state.sortBy) {
+        case 'last-ren-desc':
+          return cmpDateDesc(a.lastRenovationDate, b.lastRenovationDate);
+        case 'demolition-asc':
+          return cmpDateAsc(a.demolitionDate, b.demolitionDate);
+        case 'construction-desc':
+          return cmpDateDesc(a.constructionDate, b.constructionDate);
+        case 'category-asc':
+          return a.category.localeCompare(b.category) || a.name.localeCompare(b.name);
+        case 'name-asc':
+          return a.name.localeCompare(b.name);
+        case 'next-ren-asc':
+        default:
+          return cmpDateAsc(getTargetRenovationDate(a), getTargetRenovationDate(b));
+      }
+    });
+
+    return filtered;
+  };
 
   const draw = () => {
-    const b = db.buildings.find((x) => x.id === buildingId);
-    if (!b) {
-      container.innerHTML = `<div class="card card-body"><h3>Building not found</h3><button type="button" class="btn btn-secondary" id="back-b-btn">Back</button></div>`;
-      document.getElementById('back-b-btn')?.addEventListener('click', () => navigate('buildings'));
-      return;
-    }
+    const today = getTodayISO();
+    const reminderDays = db.settings?.reminderDays ?? 30;
+    const filtered = getFilteredBuildings();
+    const total = filtered.length;
+    const size = state.pageSize === 'ALL' ? Math.max(1, total) : Number(state.pageSize);
+    const totalPages = Math.max(1, Math.ceil(total / size));
+    if (state.page > totalPages) state.page = totalPages;
+    const startIdx = (state.page - 1) * size;
+    const pageRows = filtered.slice(startIdx, startIdx + size);
 
-    const age = calculateBuildingAge(b);
-    const remLife = calculateRemainingServiceLife(b);
-    const eolAlert = getEndOfLifeWarningLevel(b, db.settings);
-    const maintStatus = getBuildingStatus(b.id, db);
-    const schedules = db.schedules.filter((s) => s.buildingId === b.id);
-    const history = (db.maintenanceHistory || []).filter((m) => m.buildingId === b.id);
-    const inspections = db.inspections.filter((i) => i.buildingId === b.id);
-    const workOrders = db.workOrders.filter((w) => w.buildingId === b.id);
-    const demolitions = (db.demolitions || []).filter((d) => d.buildingId === b.id);
-    const reconstructions = (db.reconstructions || []).filter(
-      (r) => r.originalBuildingId === b.id || r.registeredNewBuildingId === b.id
-    );
-
-    let tabContentHTML = '';
-
-    if (activeTab === 'overview') {
-      tabContentHTML = `
-        <div class="summary-grid">
-          <div class="summary-card">
-            <div>
-              <div class="summary-label">Building Age</div>
-              <div class="summary-value">${age} yrs</div>
-              <div class="summary-hint">Constructed ${formatDisplayDate(b.constructionDate) || b.yearOfConstruction}</div>
-            </div>
-          </div>
-          <div class="summary-card accent-gold">
-            <div>
-              <div class="summary-label">Est. Remaining Life</div>
-              <div class="summary-value">${remLife !== null ? `${remLife} yrs` : '—'}</div>
-              <div class="summary-hint">Est. EOL: ${formatDisplayDate(b.estimatedEndOfLifeDate)}</div>
-            </div>
-          </div>
-          <div class="summary-card accent-blue">
-            <div>
-              <div class="summary-label">Structural Condition</div>
-              <div style="margin-top:8px;">${renderBadge(b.structuralCondition)}</div>
-              <div class="summary-hint">Last Insp: ${formatDisplayDate(b.lastStructuralInspectionDate)}</div>
-            </div>
-          </div>
-          <div class="summary-card accent-green">
-            <div>
-              <div class="summary-label">Lifecycle Stage</div>
-              <div style="margin-top:8px;">${renderBadge(b.lifecycleStage)}</div>
-              <div class="summary-hint">${renderBadge(eolAlert.badge)}</div>
-            </div>
-          </div>
-        </div>
-        <div class="grid-2-cols">
-          <div class="card">
-            <div class="card-header"><h3 class="card-title">Quick Asset Summary</h3></div>
-            <div class="card-body">
-              <p style="margin:0 0 8px;"><strong>Department:</strong> ${escapeHTML(b.department)}</p>
-              <p style="margin:0 0 8px;"><strong>Jurisdiction:</strong> ${escapeHTML(b.taluk)} Taluk, ${escapeHTML(b.village || '')}, ${escapeHTML(b.district)} District</p>
-              <p style="margin:0 0 8px;"><strong>Maintenance Authority:</strong> ${escapeHTML(b.maintenanceAuthority)}</p>
-              <p style="margin:0 0 8px;"><strong>Assigned Engineer:</strong> ${escapeHTML(b.assignedEngineer)}</p>
-              <p style="margin:0;"><strong>Structural System:</strong> ${escapeHTML(b.structuralSystem || 'RCC Framed Structure')}</p>
-              ${
-                b.previousBuildingId
-                  ? `<p style="margin:10px 0 0;"><strong>Predecessor Asset:</strong> <a href="#prev" class="jump-bldg" data-id="${escapeHTML(b.previousBuildingId)}">${escapeHTML(b.previousBuildingId)}</a></p>`
-                  : ''
-              }
-            </div>
-          </div>
-          <div class="card">
-            <div class="card-header"><h3 class="card-title">Building Photograph</h3></div>
-            <div class="card-body" style="text-align:center;">
-              <img src="${b.imageData || tnGovBuildingImg}" alt="${escapeHTML(b.name)}" style="max-height:200px;max-width:100%;object-fit:cover;border-radius:6px;border:1px solid var(--border-light);" />
-            </div>
-          </div>
-        </div>
-      `;
-    } else if (activeTab === 'info') {
-      tabContentHTML = `
-        <div class="card">
-          <div class="card-header">
-            <h3 class="card-title">Complete Building Information</h3>
-            <button type="button" class="btn btn-secondary btn-sm" id="prof-edit-btn">Edit Details</button>
-          </div>
-          <div class="card-body">
-            <div class="form-grid">
-              <div><div class="form-label">Building ID</div><div>${escapeHTML(b.id)}</div></div>
-              <div><div class="form-label">Building Name</div><div>${escapeHTML(b.name)}</div></div>
-              <div><div class="form-label">Category</div><div>${escapeHTML(b.category)}</div></div>
-              <div><div class="form-label">District / Taluk / Village</div><div>${escapeHTML(b.district)} / ${escapeHTML(b.taluk)} / ${escapeHTML(b.village || '—')}</div></div>
-              <div><div class="form-label">Department</div><div>${escapeHTML(b.department)}</div></div>
-              <div><div class="form-label">Maintenance Authority</div><div>${escapeHTML(b.maintenanceAuthority)}</div></div>
-              <div><div class="form-label">Construction Date / Year</div><div>${formatDisplayDate(b.constructionDate)} (${b.yearOfConstruction})</div></div>
-              <div><div class="form-label">Original Construction Cost</div><div>${formatINR(b.originalConstructionCost)}</div></div>
-              <div><div class="form-label">Construction Agency</div><div>${escapeHTML(b.constructionAgency || 'PWD')}</div></div>
-              <div><div class="form-label">Structural System</div><div>${escapeHTML(b.structuralSystem || 'RCC Framed Structure')}</div></div>
-              <div><div class="form-label">Floors &amp; Area</div><div>${b.floors} Floors &bull; ${Number(b.areaSqFt).toLocaleString('en-IN')} sq.ft</div></div>
-              <div><div class="form-label">Assigned Engineer</div><div>${escapeHTML(b.assignedEngineer)}</div></div>
-              <div class="full-width"><div class="form-label">Full Address</div><div>${escapeHTML(b.address)}</div></div>
-            </div>
-          </div>
-        </div>
-      `;
-    } else if (activeTab === 'timeline') {
-      tabContentHTML = `
-        <div class="card">
-          <div class="card-header">
-            <h3 class="card-title">11-Stage Building Lifecycle Timeline</h3>
-            <button type="button" class="btn btn-primary btn-sm" id="prof-lc-edit-btn">Update Lifecycle / Lifespan</button>
-          </div>
-          <div class="card-body">
-            ${renderLifecycleTimelineHTML(b)}
-            <div class="notice-box warning" style="margin-bottom:0;">
-              Expected Service Life: <strong>${b.expectedServiceLifeYears} years</strong> &bull;
-              Estimated End-of-Service-Life: <strong>${formatDisplayDate(b.estimatedEndOfLifeDate)}</strong> &bull;
-              Planning indicator only (not an automatic demolition trigger).
-            </div>
-          </div>
-        </div>
-      `;
-    } else if (activeTab === 'maintenance') {
-      tabContentHTML = `
-        <div class="card" style="margin-bottom:16px;">
-          <div class="card-header">
-            <h3 class="card-title">Active Maintenance Schedules (${schedules.length})</h3>
-            <button type="button" class="btn btn-secondary btn-sm" id="prof-goto-sched">Manage Schedules</button>
-          </div>
-          <div class="table-responsive">
-            <table class="data-table">
-              <thead><tr><th>Category</th><th>Last Completed</th><th>Interval</th><th>Next Due</th><th>Est. Cost</th><th>Status</th></tr></thead>
-              <tbody>
-                ${
-                  schedules.length === 0
-                    ? '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">No schedules configured.</td></tr>'
-                    : schedules
-                        .map((s) => `
-                          <tr>
-                            <td><strong>${escapeHTML(s.category)}</strong></td>
-                            <td>${formatDisplayDate(s.lastCompletedDate)}</td>
-                            <td>${s.intervalValue} ${escapeHTML(s.intervalUnit)}</td>
-                            <td><strong>${formatDisplayDate(s.nextDueDate)}</strong></td>
-                            <td>${formatINR(s.estimatedCost)}</td>
-                            <td>${renderBadge(computeScheduleStatus(s, reminderDays))}</td>
-                          </tr>`)
-                        .join('')
-                }
-              </tbody>
-            </table>
-          </div>
-        </div>
-        <div class="card">
-          <div class="card-header"><h3 class="card-title">Completed Maintenance History (${history.length})</h3></div>
-          <div class="table-responsive">
-            <table class="data-table">
-              <thead><tr><th>Date</th><th>Category</th><th>Cost</th><th>Contractor</th><th>Verified By</th><th>Remarks</th></tr></thead>
-              <tbody>
-                ${
-                  history.length === 0
-                    ? '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">No completed records logged yet.</td></tr>'
-                    : history
-                        .map((h) => `
-                          <tr>
-                            <td>${formatDisplayDate(h.completedDate)}</td>
-                            <td><strong>${escapeHTML(h.category)}</strong></td>
-                            <td>${formatINR(h.cost)}</td>
-                            <td>${escapeHTML(h.contractorName)}</td>
-                            <td>${escapeHTML(h.verifiedBy)}</td>
-                            <td>${escapeHTML(h.remarks)}</td>
-                          </tr>`)
-                        .join('')
-                }
-              </tbody>
-            </table>
-          </div>
-        </div>
-      `;
-    } else if (activeTab === 'inspections') {
-      tabContentHTML = `
-        <div class="card">
-          <div class="card-header">
-            <h3 class="card-title">Structural Inspections (${inspections.length})</h3>
-            <button type="button" class="btn btn-primary btn-sm" id="prof-goto-insp">+ Record Inspection</button>
-          </div>
-          <div class="table-responsive">
-            <table class="data-table">
-              <thead><tr><th>ID / Date</th><th>Type</th><th>Structural Condition</th><th>Component Observations</th><th>Recommended Action</th><th>Approval</th></tr></thead>
-              <tbody>
-                ${
-                  inspections.length === 0
-                    ? '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">No structural inspections recorded.</td></tr>'
-                    : inspections
-                        .map((i) => `
-                          <tr>
-                            <td><strong>${escapeHTML(i.id)}</strong><div style="font-size:11.5px;color:var(--text-muted);">${formatDisplayDate(i.inspectionDate)}</div></td>
-                            <td>${escapeHTML(i.inspectionType || 'Routine Structural')}</td>
-                            <td>${renderBadge(i.structuralCondition)}</td>
-                            <td style="font-size:12px;max-width:280px;">
-                              <div><strong>Roof:</strong> ${escapeHTML(i.roofCondition || '—')}</div>
-                              <div><strong>Beams/Cols:</strong> ${escapeHTML(i.columnBeamCondition || '—')}</div>
-                              <div><strong>Notes:</strong> ${escapeHTML(i.observations)}</div>
-                            </td>
-                            <td>${escapeHTML(i.recommendedAction)}</td>
-                            <td>${renderBadge(i.approvalStatus || 'Pending Review')}</td>
-                          </tr>`)
-                        .join('')
-                }
-              </tbody>
-            </table>
-          </div>
-        </div>
-      `;
-    } else if (activeTab === 'renovation') {
-      tabContentHTML = `
-        <div class="card">
-          <div class="card-header">
-            <h3 class="card-title">Renovation &amp; Work Order History (${workOrders.length})</h3>
-          </div>
-          <div class="table-responsive">
-            <table class="data-table">
-              <thead><tr><th>Work Order</th><th>Work Category</th><th>Contractor</th><th>Budget</th><th>Progress</th><th>Status</th></tr></thead>
-              <tbody>
-                ${
-                  workOrders.length === 0
-                    ? '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">No renovation work orders for this building.</td></tr>'
-                    : workOrders
-                        .map((w) => `
-                          <tr>
-                            <td><strong>${escapeHTML(w.id)}</strong></td>
-                            <td>${escapeHTML(w.category)}</td>
-                            <td>${escapeHTML(w.contractorName)}</td>
-                            <td>${formatINR(w.approvedBudget)}</td>
-                            <td>${w.progress}%</td>
-                            <td>${renderBadge(w.status)}</td>
-                          </tr>`)
-                        .join('')
-                }
-              </tbody>
-            </table>
-          </div>
-        </div>
-      `;
-    } else if (activeTab === 'demolition') {
-      tabContentHTML = `
-        <div class="card">
-          <div class="card-header">
-            <h3 class="card-title">Demolition Records (${demolitions.length})</h3>
-            <button type="button" class="btn btn-secondary btn-sm" id="prof-goto-dem">Open Demolition Module</button>
-          </div>
-          <div class="card-body">
-            ${
-              demolitions.length === 0
-                ? `<div style="color:var(--text-muted);">No demolition recommendations or approvals recorded. Demolition Status: ${renderBadge(b.demolitionStatus || 'None')}</div>`
-                : demolitions
-                    .map((d) => `
-                      <div style="border:1px solid var(--border-light);border-radius:6px;padding:12px;margin-bottom:10px;">
-                        <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-                          <strong>${escapeHTML(d.id)} (Inspection Ref: ${escapeHTML(d.structuralAssessmentRef)})</strong>
-                          ${renderBadge(d.approvalStatus)}
-                        </div>
-                        <div style="font-size:12.5px;"><strong>Assessment:</strong> ${escapeHTML(d.engineerAssessment)}</div>
-                        <div style="font-size:12.5px;"><strong>Justification:</strong> ${escapeHTML(d.justification)}</div>
-                        <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-                          Authority: ${escapeHTML(d.approvalAuthority)} &bull; Est Cost: ${formatINR(d.estimatedCost)} &bull; Actual Cost: ${d.actualCost ? formatINR(d.actualCost) : '—'}
-                        </div>
-                      </div>`)
-                    .join('')
-            }
-          </div>
-        </div>
-      `;
-    } else if (activeTab === 'reconstruction') {
-      tabContentHTML = `
-        <div class="card">
-          <div class="card-header">
-            <h3 class="card-title">Reconstruction History (${reconstructions.length})</h3>
-            <button type="button" class="btn btn-secondary btn-sm" id="prof-goto-rec">Open Reconstruction Module</button>
-          </div>
-          <div class="card-body">
-            ${
-              reconstructions.length === 0
-                ? `<div style="color:var(--text-muted);">No reconstruction projects linked to this asset. Status: ${renderBadge(b.reconstructionStatus || 'Not Required')}</div>`
-                : reconstructions
-                    .map((r) => `
-                      <div style="border:1px solid var(--border-light);border-radius:6px;padding:12px;margin-bottom:10px;">
-                        <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-                          <strong>${escapeHTML(r.id)} — ${escapeHTML(r.proposedBuildingType)} (${r.proposedFloors} Floors)</strong>
-                          ${renderBadge(r.tenderStatus)}
-                        </div>
-                        <div style="font-size:12.5px;">Original Asset: <strong>${escapeHTML(r.originalBuildingId)}</strong> &bull; Progress: <strong>${r.progress}%</strong> &bull; Budget: ${formatINR(r.approvedBudget)}</div>
-                        <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-                          Contractor: ${escapeHTML(r.contractorName)} &bull; Registered New Building: ${r.registeredNewBuildingId ? escapeHTML(r.registeredNewBuildingId) : 'Pending Completion'}
-                        </div>
-                      </div>`)
-                    .join('')
-            }
-          </div>
-        </div>
-      `;
-    } else if (activeTab === 'documents') {
-      const docs = [
-        ...inspections.filter((i) => i.supportingReportName).map((i) => ({ source: i.id, name: i.supportingReportName, type: 'Inspection Report', date: i.inspectionDate })),
-        ...demolitions.filter((d) => d.supportingReport).map((d) => ({ source: d.id, name: d.supportingReport, type: 'Demolition Report', date: d.approvalDate || '—' })),
-        ...reconstructions.filter((r) => r.completionCertificate).map((r) => ({ source: r.id, name: r.completionCertificate, type: 'Completion Certificate', date: r.actualCompletionDate || '—' }))
-      ];
-
-      tabContentHTML = `
-        <div class="grid-2-cols">
-          <div class="card">
-            <div class="card-header"><h3 class="card-title">Building &amp; Site Photographs</h3></div>
-            <div class="card-body">
-              <img src="${b.imageData || tnGovBuildingImg}" alt="${escapeHTML(b.name)}" style="width:100%;max-height:240px;object-fit:cover;border-radius:6px;border:1px solid var(--border-light);" />
-              ${inspections
-                .filter((i) => i.photoData || i.photoName)
-                .map(
-                  (i) => `
-                  <div style="margin-top:10px;padding:8px;border:1px solid var(--border-light);border-radius:4px;font-size:12px;">
-                    <strong>${escapeHTML(i.id)}:</strong> ${escapeHTML(i.photoName || 'Inspection Photo')}
-                    ${i.photoData ? `<img src="${i.photoData}" style="display:block;max-height:110px;margin-top:6px;border-radius:4px;" />` : ''}
-                  </div>`
-                )
-                .join('')}
-            </div>
-          </div>
-          <div class="card">
-            <div class="card-header"><h3 class="card-title">Supporting Reports &amp; Certificates (${docs.length})</h3></div>
-            <div class="table-responsive">
-              <table class="data-table">
-                <thead><tr><th>Document Name</th><th>Type</th><th>Ref</th></tr></thead>
-                <tbody>
-                  ${
-                    docs.length === 0
-                      ? '<tr><td colspan="3" style="text-align:center;color:var(--text-muted);">No supporting document filenames attached.</td></tr>'
-                      : docs.map((d) => `<tr><td><code>${escapeHTML(d.name)}</code></td><td>${escapeHTML(d.type)}</td><td>${escapeHTML(d.source)}</td></tr>`).join('')
-                  }
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      `;
-    }
+    const catCounts = {};
+    BUILDING_CATEGORIES.forEach((c) => {
+      catCounts[c] = db.buildings.filter((b) => b.category === c).length;
+    });
 
     container.innerHTML = `
-      ${renderBreadcrumbs([
-        { label: 'Dashboard', route: 'dashboard' },
-        { label: 'Building Registry', route: 'buildings' },
-        { label: b.id }
-      ])}
-
       <div class="page-header">
         <div>
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-            <h1 class="page-title">${escapeHTML(b.name)}</h1>
-            ${renderBadge(b.lifecycleStage)}
-            ${renderBadge(maintStatus)}
-          </div>
-          <p class="page-subtitle">
-            ID: <strong>${escapeHTML(b.id)}</strong> &bull; ${escapeHTML(b.taluk)} Taluk, ${escapeHTML(b.district)} District &bull; ${escapeHTML(b.category)}
-          </p>
+          <h1 class="page-title">Buildings Database (${db.buildings.length} Records)</h1>
         </div>
-        <div class="header-actions no-print">
-          <button type="button" class="btn btn-secondary" id="prof-print-btn">
-            <i data-lucide="printer" style="width:15px;height:15px;"></i> Print
+        <div class="header-actions">
+          <button type="button" class="btn btn-secondary" id="btn-export-csv">
+            <i data-lucide="download" style="width:15px;height:15px;"></i> Export CSV
           </button>
-          <button type="button" class="btn btn-secondary" id="prof-export-btn">
-            <i data-lucide="download" style="width:15px;height:15px;"></i> Export Profile
-          </button>
-          <button type="button" class="btn btn-primary" id="prof-back-btn">
-            <i data-lucide="arrow-left" style="width:15px;height:15px;"></i> Back to Registry
+          <button type="button" class="btn btn-primary" id="btn-add-building">
+            <i data-lucide="plus" style="width:15px;height:15px;"></i> Add Building
           </button>
         </div>
       </div>
 
-      <div class="tabs-bar no-print">
-        ${PROFILE_TABS.map(
-          (t) => `<button type="button" class="tab-btn ${activeTab === t.id ? 'active' : ''}" data-ptab="${t.id}">${escapeHTML(t.label)}</button>`
+      <!-- Category Quick Separation Pills -->
+      <div class="category-pills-bar">
+        <button type="button" class="cat-pill ${state.category === 'ALL' ? 'active' : ''}" data-cat="ALL">
+          All (${db.buildings.length})
+        </button>
+        ${BUILDING_CATEGORIES.map(
+          (c) => `
+          <button type="button" class="cat-pill ${state.category === c ? 'active' : ''}" data-cat="${escapeHTML(c)}">
+            ${escapeHTML(c)} (${catCounts[c]})
+          </button>
+        `
         ).join('')}
       </div>
 
-      <div>${tabContentHTML}</div>
+      <!-- Filter Bar: Categories, Dates, Status, Search -->
+      <div class="filter-bar">
+        <div class="filter-field search-field">
+          <label class="filter-label" for="flt-search">Search</label>
+          <input
+            type="text"
+            id="flt-search"
+            class="form-control"
+            placeholder="ID, building name, taluk, or renovation item..."
+            value="${escapeHTML(state.search)}"
+          />
+        </div>
+
+        <div class="filter-field">
+          <label class="filter-label" for="flt-cat">Category</label>
+          <select id="flt-cat" class="form-control">
+            <option value="ALL">All Categories</option>
+            ${BUILDING_CATEGORIES.map(
+              (c) => `<option value="${escapeHTML(c)}" ${state.category === c ? 'selected' : ''}>${escapeHTML(c)}</option>`
+            ).join('')}
+          </select>
+        </div>
+
+        <div class="filter-field">
+          <label class="filter-label" for="flt-status">Status</label>
+          <select id="flt-status" class="form-control">
+            <option value="ALL" ${state.status === 'ALL' ? 'selected' : ''}>All Statuses</option>
+            <option value="DUE_ALERT" ${state.status === 'DUE_ALERT' ? 'selected' : ''}>Needs Attention (Overdue + Due Soon)</option>
+            <option value="Overdue" ${state.status === 'Overdue' ? 'selected' : ''}>Overdue</option>
+            <option value="Due Today" ${state.status === 'Due Today' ? 'selected' : ''}>Due Today</option>
+            <option value="Due Soon" ${state.status === 'Due Soon' ? 'selected' : ''}>Due Soon (Next 30 Days)</option>
+            <option value="Upcoming" ${state.status === 'Upcoming' ? 'selected' : ''}>Upcoming</option>
+            <option value="DEMOLITION_ALL" ${state.status === 'DEMOLITION_ALL' ? 'selected' : ''}>All Demolition Records</option>
+            <option value="Demolition Scheduled" ${state.status === 'Demolition Scheduled' ? 'selected' : ''}>Demolition Scheduled</option>
+            <option value="Demolished" ${state.status === 'Demolished' ? 'selected' : ''}>Demolished</option>
+          </select>
+        </div>
+
+        <div class="filter-field">
+          <label class="filter-label" for="flt-date-field">Date Type</label>
+          <select id="flt-date-field" class="form-control">
+            <option value="nextRenovationDate" ${state.dateField === 'nextRenovationDate' ? 'selected' : ''}>Next Renovation Date</option>
+            <option value="lastRenovationDate" ${state.dateField === 'lastRenovationDate' ? 'selected' : ''}>Last Renovation Date</option>
+            <option value="demolitionDate" ${state.dateField === 'demolitionDate' ? 'selected' : ''}>Demolition Date</option>
+            <option value="constructionDate" ${state.dateField === 'constructionDate' ? 'selected' : ''}>Construction Date</option>
+          </select>
+        </div>
+
+        <div class="filter-field">
+          <label class="filter-label" for="flt-from">From Date</label>
+          <input type="date" id="flt-from" class="form-control" value="${escapeHTML(state.fromDate)}" />
+        </div>
+
+        <div class="filter-field">
+          <label class="filter-label" for="flt-to">To Date</label>
+          <input type="date" id="flt-to" class="form-control" value="${escapeHTML(state.toDate)}" />
+        </div>
+
+        <div class="filter-field">
+          <label class="filter-label" for="flt-sort">Sort By</label>
+          <select id="flt-sort" class="form-control">
+            <option value="next-ren-asc" ${state.sortBy === 'next-ren-asc' ? 'selected' : ''}>Next Renovation (Soonest)</option>
+            <option value="last-ren-desc" ${state.sortBy === 'last-ren-desc' ? 'selected' : ''}>Last Renovation (Latest)</option>
+            <option value="demolition-asc" ${state.sortBy === 'demolition-asc' ? 'selected' : ''}>Demolition Date</option>
+            <option value="construction-desc" ${state.sortBy === 'construction-desc' ? 'selected' : ''}>Construction Date (Newest)</option>
+            <option value="category-asc" ${state.sortBy === 'category-asc' ? 'selected' : ''}>Category (A-Z)</option>
+            <option value="name-asc" ${state.sortBy === 'name-asc' ? 'selected' : ''}>Building Name (A-Z)</option>
+          </select>
+        </div>
+
+        <div class="filter-field" style="justify-content:flex-end;">
+          <label class="filter-label">&nbsp;</label>
+          <button type="button" class="btn btn-secondary" id="btn-reset-filters">Reset Filters</button>
+        </div>
+      </div>
+
+      <!-- Database Table -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <span class="card-title">Showing ${pageRows.length} of ${total} matching buildings</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <label for="pg-size" style="font-size:12px;">Rows:</label>
+            <select id="pg-size" class="form-control" style="width:auto;padding:4px 8px;font-size:12px;">
+              <option value="25" ${String(state.pageSize) === '25' ? 'selected' : ''}>25</option>
+              <option value="50" ${String(state.pageSize) === '50' ? 'selected' : ''}>50</option>
+              <option value="100" ${String(state.pageSize) === '100' ? 'selected' : ''}>100</option>
+              <option value="ALL" ${String(state.pageSize) === 'ALL' ? 'selected' : ''}>All (${total})</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Building</th>
+                <th>Category</th>
+                <th>Construction Date</th>
+                <th>Last Renovation</th>
+                <th>Next Renovation</th>
+                <th>Demolition Date</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                pageRows.length === 0
+                  ? '<tr><td colspan="7" style="text-align:center;padding:28px;">No buildings match the selected filters.</td></tr>'
+                  : pageRows
+                      .map(
+                        (b) => `
+                          <tr>
+                            <td>
+                              <button type="button" class="building-link-btn" data-view-id="${escapeHTML(b.id)}">
+                                <strong>${escapeHTML(b.id)}</strong>
+                                <div>${escapeHTML(b.name)}</div>
+                              </button>
+                              <div class="cell-sub">${escapeHTML(b.taluk)} &bull; ${escapeHTML(b.department)}</div>
+                            </td>
+                            <td>${escapeHTML(b.category)}</td>
+                            <td>${formatDisplayDate(b.constructionDate)}</td>
+                            <td>${formatDisplayDate(b.lastRenovationDate)}</td>
+                            <td><strong>${formatDisplayDate(b.nextRenovationDate)}</strong></td>
+                            <td>${formatDisplayDate(b.demolitionDate)}</td>
+                            <td>
+                              <div class="table-actions">
+                                <button type="button" class="btn btn-secondary btn-sm btn-edit-b" data-id="${escapeHTML(b.id)}">Edit</button>
+                                ${
+                                  b.demolitionDate
+                                    ? ''
+                                    : `<button type="button" class="btn btn-primary btn-sm btn-ren-b" data-id="${escapeHTML(b.id)}">Renovated</button>`
+                                }
+                              </div>
+                            </td>
+                          </tr>
+                        `
+                      )
+                      .join('')
+              }
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card-footer pagination-bar">
+          <span>Page ${state.page} of ${totalPages}</span>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-secondary btn-sm" id="pg-prev" ${state.page <= 1 ? 'disabled' : ''}>Previous</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="pg-next" ${state.page >= totalPages ? 'disabled' : ''}>Next</button>
+          </div>
+        </div>
+      </div>
     `;
 
     refreshIcons();
-    bindBreadcrumbEvents(container, navigate);
 
-    container.querySelectorAll('.tab-btn').forEach((btn) => {
+    // Events
+    container.querySelectorAll('.cat-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
-        activeTab = btn.getAttribute('data-ptab');
+        state.category = btn.getAttribute('data-cat') || 'ALL';
+        state.page = 1;
         draw();
       });
     });
 
-    document.getElementById('prof-back-btn')?.addEventListener('click', () => navigate('buildings'));
-    document.getElementById('prof-print-btn')?.addEventListener('click', () => window.print());
-    document.getElementById('prof-export-btn')?.addEventListener('click', () => {
-      const payload = JSON.stringify({ building: b, schedules, history, inspections, workOrders, demolitions, reconstructions }, null, 2);
-      const blob = new Blob([payload], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${b.id}_lifecycle_profile.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      showToast(`Exported lifecycle profile for ${b.id}.`, 'success');
+    document.getElementById('flt-search')?.addEventListener('input', (e) => {
+      state.search = e.target.value;
+      state.page = 1;
+      draw();
+      const input = document.getElementById('flt-search');
+      if (input) {
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
     });
 
-    document.getElementById('prof-edit-btn')?.addEventListener('click', () => openEditBuildingModal(b.id, db, user, draw));
-    document.getElementById('prof-lc-edit-btn')?.addEventListener('click', () => openLifecycleUpdateModal(b.id, db, user, draw));
-    document.getElementById('prof-goto-sched')?.addEventListener('click', () => navigate('maintenance'));
-    document.getElementById('prof-goto-insp')?.addEventListener('click', () => navigate('inspections'));
-    document.getElementById('prof-goto-dem')?.addEventListener('click', () => navigate('demolition'));
-    document.getElementById('prof-goto-rec')?.addEventListener('click', () => navigate('reconstruction'));
+    document.getElementById('flt-cat')?.addEventListener('change', (e) => {
+      state.category = e.target.value;
+      state.page = 1;
+      draw();
+    });
 
-    container.querySelectorAll('.jump-bldg').forEach((a) => {
-      a.addEventListener('click', (e) => {
-        e.preventDefault();
-        onViewBuilding(a.getAttribute('data-id'), 'overview');
+    document.getElementById('flt-status')?.addEventListener('change', (e) => {
+      state.status = e.target.value;
+      state.page = 1;
+      draw();
+    });
+
+    document.getElementById('flt-date-field')?.addEventListener('change', (e) => {
+      state.dateField = e.target.value;
+      state.page = 1;
+      draw();
+    });
+
+    document.getElementById('flt-from')?.addEventListener('change', (e) => {
+      state.fromDate = e.target.value;
+      state.page = 1;
+      draw();
+    });
+
+    document.getElementById('flt-to')?.addEventListener('change', (e) => {
+      state.toDate = e.target.value;
+      state.page = 1;
+      draw();
+    });
+
+    document.getElementById('flt-sort')?.addEventListener('change', (e) => {
+      state.sortBy = e.target.value;
+      state.page = 1;
+      draw();
+    });
+
+    document.getElementById('btn-reset-filters')?.addEventListener('click', () => {
+      state.search = '';
+      state.category = 'ALL';
+      state.status = 'ALL';
+      state.dateField = 'nextRenovationDate';
+      state.fromDate = '';
+      state.toDate = '';
+      state.sortBy = 'next-ren-asc';
+      state.page = 1;
+      draw();
+    });
+
+    document.getElementById('pg-size')?.addEventListener('change', (e) => {
+      state.pageSize = e.target.value;
+      state.page = 1;
+      draw();
+    });
+
+    document.getElementById('pg-prev')?.addEventListener('click', () => {
+      if (state.page > 1) {
+        state.page -= 1;
+        draw();
+      }
+    });
+
+    document.getElementById('pg-next')?.addEventListener('click', () => {
+      if (state.page < totalPages) {
+        state.page += 1;
+        draw();
+      }
+    });
+
+    document.getElementById('btn-export-csv')?.addEventListener('click', () => {
+      exportBuildingsToCSV(filtered, `buildings-database-${today}.csv`);
+      showToast(`Exported ${filtered.length} records to CSV.`);
+    });
+
+    document.getElementById('btn-add-building')?.addEventListener('click', () => {
+      if (typeof onOpenAddPage === 'function') {
+        onOpenAddPage();
+        return;
+      }
+      openBuildingFormModal(db, null, () => {
+        if (typeof onDBChanged === 'function') onDBChanged();
+        draw();
+      });
+    });
+
+    container.querySelectorAll('.building-link-btn[data-view-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-view-id');
+        if (id && typeof onViewBuilding === 'function') {
+          onViewBuilding(id);
+        }
+      });
+    });
+
+    container.querySelectorAll('.btn-edit-b').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const b = db.buildings.find((x) => x.id === btn.getAttribute('data-id'));
+        if (!b) return;
+        openBuildingFormModal(db, b, () => {
+          if (typeof onDBChanged === 'function') onDBChanged();
+          draw();
+        });
+      });
+    });
+
+    container.querySelectorAll('.btn-ren-b').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const b = db.buildings.find((x) => x.id === btn.getAttribute('data-id'));
+        if (!b) return;
+        openMarkRenovatedModal(db, b, () => {
+          if (typeof onDBChanged === 'function') onDBChanged();
+          draw();
+        });
       });
     });
   };
 
   draw();
-}
-
-export function openBuildingDetailsModal(buildingId, db) {
-  const b = db.buildings.find((x) => x.id === buildingId);
-  if (!b) return;
-  const age = calculateBuildingAge(b);
-  openModal({
-    title: `Quick Profile — ${b.id}`,
-    large: true,
-    bodyHTML: `
-      <p><strong>${escapeHTML(b.name)}</strong> ${renderBadge(b.lifecycleStage)} ${renderBadge(b.structuralCondition)}</p>
-      <p style="font-size:13px;color:var(--text-secondary);">
-        ${escapeHTML(b.taluk)} Taluk, ${escapeHTML(b.district)} District &bull; Built ${b.yearOfConstruction} (${age} yrs) &bull; Est. End of Life: ${formatDisplayDate(b.estimatedEndOfLifeDate)}
-      </p>
-      <p style="font-size:13px;"><strong>Department:</strong> ${escapeHTML(b.department)} | <strong>Engineer:</strong> ${escapeHTML(b.assignedEngineer)}</p>
-    `
-  });
-}
-
-function openEditBuildingModal(buildingId, db, user, onSaved) {
-  const dist = getActiveDistrict();
-  const taluks = getTalukList(dist);
-  const b = db.buildings.find((x) => x.id === buildingId);
-  if (!b) return;
-  const villages = getVillagesForTaluk(b.taluk, dist);
-
-  openModal({
-    title: `Edit Building (${dist.name} District) — ${b.id}`,
-    large: true,
-    bodyHTML: `
-      <form id="edit-bldg-form">
-        <div class="form-grid">
-          <div class="form-group">
-            <label class="form-label">Building Name <span class="req">*</span></label>
-            <input type="text" class="form-control" id="eb-name" value="${escapeHTML(b.name)}" required />
-          </div>
-          <div class="form-group">
-            <label class="form-label">Category</label>
-            <select class="form-control" id="eb-cat">
-              ${BUILDING_CATEGORIES.map((c) => `<option value="${escapeHTML(c)}" ${b.category === c ? 'selected' : ''}>${escapeHTML(c)}</option>`).join('')}
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Taluk (${escapeHTML(dist.name)})</label>
-            <select class="form-control" id="eb-taluk">
-              ${taluks.map((t) => `<option value="${escapeHTML(t)}" ${b.taluk === t ? 'selected' : ''}>${escapeHTML(t)}</option>`).join('')}
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Village / Town</label>
-            <select class="form-control" id="eb-village">
-              ${villages.map((v) => `<option value="${escapeHTML(v)}" ${b.village === v ? 'selected' : ''}>${escapeHTML(v)}</option>`).join('')}
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Department</label>
-            <select class="form-control" id="eb-dept">
-              ${DEPARTMENTS.map((d) => `<option value="${escapeHTML(d)}" ${b.department === d ? 'selected' : ''}>${escapeHTML(d)}</option>`).join('')}
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Assigned Engineer</label>
-            <input type="text" class="form-control" id="eb-eng" value="${escapeHTML(b.assignedEngineer)}" required />
-          </div>
-          <div class="form-group">
-            <label class="form-label">Maintenance Authority</label>
-            <input type="text" class="form-control" id="eb-auth" value="${escapeHTML(b.maintenanceAuthority)}" required />
-          </div>
-          <div class="form-group">
-            <label class="form-label">Floors / Area (sq.ft)</label>
-            <div style="display:flex;gap:8px;">
-              <input type="number" class="form-control" id="eb-floors" value="${b.floors}" min="1" required />
-              <input type="number" class="form-control" id="eb-area" value="${b.areaSqFt}" min="100" required />
-            </div>
-          </div>
-          <div class="form-group full-width">
-            <label class="form-label">Address</label>
-            <textarea rows="2" class="form-control" id="eb-addr" required>${escapeHTML(b.address)}</textarea>
-          </div>
-        </div>
-        <div class="modal-footer" style="padding-right:0;padding-bottom:0;">
-          <button type="submit" class="btn btn-primary">Save Changes</button>
-        </div>
-      </form>
-    `,
-    onMount: (close) => {
-      document.getElementById('eb-taluk')?.addEventListener('change', (e) => {
-        const vs = getVillagesForTaluk(e.target.value, dist);
-        document.getElementById('eb-village').innerHTML = vs
-          .map((v) => `<option value="${escapeHTML(v)}">${escapeHTML(v)}</option>`)
-          .join('');
-        const sub = getEngineerForTaluk(e.target.value, dist);
-        document.getElementById('eb-auth').value = sub.name;
-        document.getElementById('eb-eng').value = sub.engineerName;
-      });
-
-      document.getElementById('edit-bldg-form')?.addEventListener('submit', (e) => {
-        e.preventDefault();
-        b.name = document.getElementById('eb-name').value.trim();
-        b.category = document.getElementById('eb-cat').value;
-        b.district = dist.name;
-        b.taluk = document.getElementById('eb-taluk').value;
-        b.village = document.getElementById('eb-village').value;
-        b.department = document.getElementById('eb-dept').value;
-        b.maintenanceAuthority = document.getElementById('eb-auth').value.trim();
-        b.subdivision = b.maintenanceAuthority;
-        b.assignedEngineer = document.getElementById('eb-eng').value.trim();
-        b.floors = Number(document.getElementById('eb-floors').value);
-        b.areaSqFt = Number(document.getElementById('eb-area').value);
-        b.address = document.getElementById('eb-addr').value.trim();
-
-        logActivity(db, user.name, `Updated building ${b.name}`, b.id);
-        saveDB(db);
-        close();
-        showToast(`Updated ${b.id} successfully.`, 'success');
-        onSaved();
-      });
-    }
-  });
 }

@@ -1,4 +1,4 @@
-import tnEmblem from '../assets/images/tn-emblem.svg';
+import tnLogo from '../assets/images/tn-logo.webp';
 import { getActiveDistrict } from './config.js';
 import { escapeHTML, openModal, refreshIcons, showToast } from './ui.js';
 
@@ -24,7 +24,7 @@ export function setCurrentUser(user) {
 
 export function logoutUser(onLoggedOut) {
   setCurrentUser(null);
-  showToast('Logged out of TN SmartGov portal.');
+  showToast('Logged out.');
   if (typeof onLoggedOut === 'function') onLoggedOut();
 }
 
@@ -36,39 +36,37 @@ export function authenticateUser(usernameInput, passwordInput, users) {
       u.password === passwordInput
   );
   if (!found) {
-    return { ok: false, error: 'Invalid username or password. Please verify or use a demo account.' };
+    return { ok: false, error: 'Invalid username or password.' };
   }
   if (found.active === false) {
-    return { ok: false, error: 'This demo account is currently deactivated in User Management.' };
+    return { ok: false, error: 'This account is deactivated.' };
   }
   return { ok: true, user: found };
 }
 
 export function renderLoginPage(container, db, onLoginSuccess) {
   const dist = getActiveDistrict();
-  const rememberedUsername = localStorage.getItem(REMEMBER_USER_KEY) || 'admin';
+  const storedUsername = localStorage.getItem(REMEMBER_USER_KEY);
+  const rememberedUsername =
+    db.users.some((u) => u.username === storedUsername) ? storedUsername : db.users[0]?.username || 'admin';
 
   container.innerHTML = `
     <div class="login-shell">
       <div class="login-top-strip">
-        <span>
-          <i data-lucide="landmark" style="width:15px;height:15px;color:#C6A45C;"></i>
-          <strong>GOVERNMENT OF TAMIL NADU</strong> &nbsp;|&nbsp; ${escapeHTML(dist.name)} District, ${escapeHTML(dist.state)}, ${escapeHTML(dist.country)}
-        </span>
-        <span>Active District: <strong style="color:#C6A45C;">${escapeHTML(dist.name)}</strong></span>
+        <span><strong>GOVERNMENT OF TAMIL NADU</strong> &nbsp;|&nbsp; ${escapeHTML(dist.name)} District</span>
       </div>
 
       <main class="login-main">
-        <!-- Left: Official Login Form -->
+        <div class="login-hero-heading">
+          <h1>${escapeHTML(dist.name)} Building Management</h1>
+          <p>Renovation tracking, demolition dates, and instant admin alerts.</p>
+        </div>
+
         <section class="login-card">
           <div class="login-card-header">
-            <img src="${tnEmblem}" alt="Official Emblem of Tamil Nadu" class="login-emblem" width="72" height="78" />
-            <div class="gov-heading">GOVERNMENT OF TAMIL NADU</div>
-            <h1 class="portal-heading">TN SmartGov</h1>
-            <p class="portal-subheading">Government Building Maintenance and Renovation Management System</p>
-            <div style="margin-top:8px;display:inline-block;padding:3px 10px;border-radius:999px;background:#FBF7EE;border:1px solid #C6A45C;color:#17365D;font-size:11.5px;font-weight:700;">
-              ${escapeHTML(dist.name)} District Portal
-            </div>
+            <img src="${tnLogo}" alt="Tamil Nadu Government Logo" class="login-tn-logo" width="64" height="64" />
+            <div class="gov-heading">Government of Tamil Nadu</div>
+            <p class="portal-subheading">Admin Portal Sign In</p>
           </div>
 
           <div class="login-form-body">
@@ -76,13 +74,13 @@ export function renderLoginPage(container, db, onLoginSuccess) {
 
             <form id="login-form" novalidate>
               <div class="form-group" style="margin-bottom: 14px;">
-                <label class="form-label" for="login-username">Username / Official ID <span class="req">*</span></label>
+                <label class="form-label" for="login-username">Admin Username <span class="req">*</span></label>
                 <input
                   type="text"
                   id="login-username"
                   class="form-control"
                   value="${escapeHTML(rememberedUsername)}"
-                  placeholder="e.g., admin or ee_district"
+                  placeholder="e.g., admin"
                   required
                 />
               </div>
@@ -115,44 +113,16 @@ export function renderLoginPage(container, db, onLoginSuccess) {
 
               <button type="submit" class="btn btn-primary" style="width: 100%; padding: 10px 14px; font-size: 14px;">
                 <i data-lucide="log-in" style="width:16px;height:16px;"></i>
-                Sign In to ${escapeHTML(dist.name)} Portal
+                Sign In as Admin
               </button>
             </form>
-          </div>
-        </section>
 
-        <!-- Right: Demo Role Quick Accounts -->
-        <section class="demo-accounts-panel">
-          <div class="demo-accounts-header">
-            <h2>${escapeHTML(dist.name)} District — Demo Accounts</h2>
-            <p>Demonstration authentication only — click "Sign In" to enter any role (Password: <code>Demo@123</code>)</p>
-          </div>
-
-          <div class="demo-accounts-list">
-            ${db.users
-              .map(
-                (u) => `
-              <div class="demo-account-row">
-                <div>
-                  <div class="demo-role-title">${escapeHTML(u.role)}</div>
-                  <div class="demo-role-meta">${escapeHTML(u.name)} — ${escapeHTML(u.designation)}</div>
-                  <div class="demo-role-creds">Username: <code>${escapeHTML(u.username)}</code> | Sub-Division: ${escapeHTML(u.subdivision || dist.name)}</div>
-                </div>
-                <button type="button" class="btn btn-primary btn-sm demo-login-btn" data-username="${escapeHTML(u.username)}">
-                  Sign In
-                </button>
-              </div>
-            `
-              )
-              .join('')}
+            <div class="login-demo-hint">
+              Admin Login: <code>admin</code> &nbsp;|&nbsp; Password: <code>Demo@123</code>
+            </div>
           </div>
         </section>
       </main>
-
-      <footer class="login-footer">
-        <span>&copy; 2026 TN SmartGov — ${escapeHTML(dist.name)} District, ${escapeHTML(dist.state)}, ${escapeHTML(dist.country)}.</span>
-        <span>Demonstration Prototype Only — Not an Official Government Service.</span>
-      </footer>
     </div>
   `;
 
@@ -170,29 +140,12 @@ export function renderLoginPage(container, db, onLoginSuccess) {
   document.getElementById('forgot-pwd-link')?.addEventListener('click', (e) => {
     e.preventDefault();
     openModal({
-      title: 'Password Recovery (Demo Interface)',
+      title: 'Admin Credentials',
       bodyHTML: `
-        <p style="margin-top:0;color:var(--text-secondary);">
-          For this local demonstration prototype (${escapeHTML(dist.name)} District), use username <code>admin</code> (or any role username shown) with password <code>Demo@123</code>.
+        <p style="margin-top:0;">
+          Use username <code>admin</code> and password <code>Demo@123</code> to sign in.
         </p>
-        <form id="forgot-demo-form">
-          <div class="form-group" style="margin-bottom:14px;">
-            <label class="form-label">Registered Official Username</label>
-            <input type="text" class="form-control" id="forgot-input" placeholder="e.g., ae_subdiv1" required />
-          </div>
-          <div style="display:flex;justify-content:flex-end;">
-            <button type="submit" class="btn btn-primary">Send Demo Reset Notice</button>
-          </div>
-        </form>
-      `,
-      onMount: (close) => {
-        document.getElementById('forgot-demo-form')?.addEventListener('submit', (ev) => {
-          ev.preventDefault();
-          const val = document.getElementById('forgot-input').value.trim();
-          close();
-          showToast(`Demo reset notice simulated for "${val}". Default password is Demo@123.`, 'success');
-        });
-      }
+      `
     });
   });
 
@@ -213,20 +166,6 @@ export function renderLoginPage(container, db, onLoginSuccess) {
     else localStorage.removeItem(REMEMBER_USER_KEY);
 
     setCurrentUser(res.user);
-    showToast(`Signed in as ${res.user.name} (${res.user.role})`, 'success');
     onLoginSuccess(res.user);
-  });
-
-  container.querySelectorAll('.demo-login-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const uname = btn.getAttribute('data-username');
-      const res = authenticateUser(uname, 'Demo@123', db.users);
-      if (res.ok) {
-        localStorage.setItem(REMEMBER_USER_KEY, res.user.username);
-        setCurrentUser(res.user);
-        showToast(`Entered demo role: ${res.user.role}`, 'success');
-        onLoginSuccess(res.user);
-      }
-    });
   });
 }
